@@ -75,7 +75,8 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
         with:
-          dotnet-version: 8.0.x
+          # setup-dotnet reads the checked-out core's global.json when no version is supplied.
+          dotnet-version: ${{ hashFiles('global.json') == '' && '8.0.x' || '' }}
       - name: Setup Node.js
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
         with:
@@ -99,6 +100,9 @@ jobs:
       - name: Package boundary gate
         shell: bash
         run: node scripts/check_package_boundary.mjs "$PACKAGE_DIR" main "${{ matrix.boundary }}"
+      - name: Install native PDF dependencies for cores with renderer checks
+        if: hashFiles('.github/actions/setup-renderers/action.yml') != ''
+        uses: ./.github/actions/setup-renderers
       - name: Packed install smoke test
         shell: bash
         run: |
@@ -118,7 +122,7 @@ jobs:
 
           # 一级标题
 
-          正文内容。
+          正文内容。DocxKit PDF acceptance.
           EOF
           npx --no-install docx-kit --version
           npx --no-install docx-kit build content.md --out output --filename 公开构建验收.docx >/dev/null
@@ -128,6 +132,31 @@ jobs:
           test -f skills/docxkit/references/examples.md
           npx --no-install docx-kit build node_modules/@dztabel/docxkit/examples/report.md --out sample >/dev/null
           npx --no-install docx-kit qa sample/report.docx --report-json sample/report.json --out sample/qa >/dev/null
+      - name: Check installed PDF export and input preservation
+        if: hashFiles('.github/actions/setup-renderers/action.yml') != ''
+        shell: bash
+        env:
+          DOCXKIT_PDF_WITH: libreoffice
+        run: |
+          cd "$RUNNER_TEMP/docxkit-install"
+          cp output/公开构建验收.docx original.docx
+          node -e "require('node:fs').symlinkSync('公开构建验收.docx', 'output/alias.docx', 'file')"
+          if npx --no-install docx-kit render-copy output/公开构建验收.docx --filename alias.docx > alias.json; then exit 1; fi
+          npx --no-install docx-kit pdf output/公开构建验收.docx --out pdf --filename native.pdf > pdf-result.json
+          pdftotext -enc UTF-8 pdf/native.pdf pdf/native.txt
+          node <<'NODE'
+          const assert = require('node:assert/strict');
+          const fs = require('node:fs');
+          const result = require('./pdf-result.json');
+          assert.equal(require('./alias.json').ok, false);
+          assert.deepEqual(fs.readFileSync('output/公开构建验收.docx'), fs.readFileSync('original.docx'));
+          assert.equal(result.ok, true);
+          assert.equal(result.engine, 'libreoffice');
+          assert.match(result.engine_version, /^\d+\.\d+/);
+          assert.ok(result.page_count > 0);
+          assert.match(fs.readFileSync('pdf/native.txt', 'utf8'), /DocxKit\s+PDF\s+acceptance/);
+          console.log(`LibreOffice ${result.engine_version} exported ${result.page_count} page(s); input preserved.`);
+          NODE
       - name: Hand the platform binary to the publish job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
