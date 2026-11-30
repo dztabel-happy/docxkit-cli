@@ -1,5 +1,5 @@
 name: release
-run-name: ${{ inputs.verify_only && 'Verify' || inputs.publish == 'true' && 'Publish' || 'Rehearse' }} DocxKit ${{ inputs.core_ref }}
+run-name: ${{ inputs.verify_only && 'Verify' || inputs.publish == 'true' && 'Publish' || inputs.rehearsal_run_id && 'Check rehearsal' || 'Rehearse' }} DocxKit ${{ inputs.core_ref }}
 
 on:
   workflow_dispatch:
@@ -18,12 +18,17 @@ on:
         description: Run development checks for a reviewed, full private commit SHA
         type: boolean
         default: false
+      rehearsal_run_id:
+        description: Successful rehearsal run to check or publish without rebuilding
+        required: false
+        type: string
 
 permissions:
+  actions: read
   contents: read
 
 env:
-  PACKAGE_DIR: wrapper/.release-package
+  PACKAGE_DIR: .release-package
 
 concurrency:
   group: docxkit-${{ inputs.verify_only && format('verify-{0}', inputs.core_ref) || format('release-{0}', github.ref) }}
@@ -42,24 +47,40 @@ jobs:
           CORE_REF: ${{ inputs.core_ref }}
           PUBLISH: ${{ inputs.publish }}
           VERIFY_ONLY: ${{ inputs.verify_only }}
+          REHEARSAL: ${{ inputs.rehearsal_run_id }}
         run: |
           if [[ "$GITHUB_REF" != refs/heads/main || ! "$CORE_REF" =~ ^[0-9a-f]{40}$ ]]; then
             echo 'Dispatch from main with a full lowercase commit SHA.' >&2
             exit 1
           fi
-          if [[ "$VERIFY_ONLY" == true && "$PUBLISH" == true ]]; then
-            echo 'Verification requires publish=false.' >&2
+          if [[ "$VERIFY_ONLY" == true && ( "$PUBLISH" == true || -n "$REHEARSAL" ) ]] ||
+             [[ "$PUBLISH" == true && -z "$REHEARSAL" ]] ||
+             [[ -n "$REHEARSAL" && ! "$REHEARSAL" =~ ^[1-9][0-9]*$ ]]; then
+            echo 'Select verification, a fresh rehearsal, or a previous rehearsal to check or publish.' >&2
             exit 1
           fi
           echo "sha=$CORE_REF" >> "$GITHUB_OUTPUT"
+      - name: Match the successful rehearsal to both commits
+        if: inputs.rehearsal_run_id != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REHEARSAL: ${{ inputs.rehearsal_run_id }}
+          CORE_SHA: ${{ inputs.core_ref }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$REHEARSAL" |
+            jq -e --arg core "$CORE_SHA" --arg public "$GITHUB_SHA" '
+              .event == "workflow_dispatch" and .status == "completed" and .conclusion == "success" and
+              .path == ".github/workflows/release.yml" and .head_branch == "main" and .head_sha == $public and
+              .display_title == ("Rehearse DocxKit " + $core)' >/dev/null
 
   verify-core:
-    if: inputs.verify_only
+    if: inputs.rehearsal_run_id == ''
     needs: resolve-core-ref
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-2022]
+        os: [macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
       - &checkout-core
@@ -84,10 +105,29 @@ jobs:
           rm -f -- "$key" "$hosts"
           git checkout --quiet --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$CORE_SHA"
-      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+      - &setup-dotnet
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
         with:
           global-json-file: global.json
+      - &setup-node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: '24'
+          package-manager-cache: false
+          registry-url: https://registry.npmjs.org
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
       - uses: ./.github/actions/setup-renderers
+        with:
+          visual: 'true'
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          path: public
+          persist-credentials: false
+      - name: Check release metadata and repository boundaries
+        shell: bash
+        run: node scripts/check_release_metadata.mjs public > "$RUNNER_TEMP/metadata.log" 2>&1
       - name: Prepare Windows path tests
         if: runner.os == 'Windows'
         shell: pwsh
@@ -121,176 +161,110 @@ jobs:
         shell: bash
         run: dotnet format DocxKit.sln --verify-no-changes --no-restore > "$RUNNER_TEMP/format.log" 2>&1
 
-  build-platform:
+      - name: Compare native visual baselines
+        shell: bash
+        run: |
+          bash scripts/visual_regression.sh > "$RUNNER_TEMP/visual.log" 2>&1
+          grep -E '^visual regression passed: [0-9]+/[0-9]+ samples, [0-9]+ pages compared against working \+ reference$' "$RUNNER_TEMP/visual.log"
+
+  main-package:
     if: ${{ !inputs.verify_only }}
-    needs: resolve-core-ref
+    needs: [resolve-core-ref, verify-core]
+    runs-on: ubuntu-latest
+    outputs:
+      sha512: ${{ steps.pack.outputs.sha512 }}
+    env:
+      KIND: main
+      BOUNDARY: main
+    steps:
+      - *checkout-core
+      - *setup-node
+      - &stage
+        name: Stage the distribution files
+        shell: bash
+        run: node scripts/stage_npm_package.mjs "$PACKAGE_DIR" > "$RUNNER_TEMP/stage.log" 2>&1
+      - &pack
+        name: Pack and check the candidate
+        id: pack
+        shell: bash
+        run: |
+          node scripts/check_package_boundary.mjs "$PACKAGE_DIR" --pack-to candidate "$BOUNDARY" > "$RUNNER_TEMP/pack.log" 2>&1
+          digest=$(openssl dgst -sha512 -r candidate/*.tgz | cut -d' ' -f1)
+          [[ "$digest" =~ ^[0-9a-f]{128}$ ]]
+          echo "sha512=$digest" >> "$GITHUB_OUTPUT"
+      - &upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: candidate-${{ env.KIND }}-${{ steps.pack.outputs.sha512 }}
+          path: candidate/*.tgz
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
+
+  build-platform:
+    needs: [resolve-core-ref, main-package]
     strategy:
       fail-fast: false
       matrix:
         include:
           - runner: macos-15
             rid: osx-arm64
-            platform_dir: darwin-arm64
+            kind: darwin-arm64
             boundary: darwin
-            binary: docx-kit
-          - runner: windows-latest
+          - runner: windows-2025
             rid: win-x64
-            platform_dir: win32-x64
+            kind: win32-x64
             boundary: win32
-            binary: docx-kit.exe
     runs-on: ${{ matrix.runner }}
+    env:
+      KIND: ${{ matrix.kind }}
+      BOUNDARY: ${{ matrix.boundary }}
+      RID: ${{ matrix.rid }}
     steps:
       - *checkout-core
-      - name: Checkout public wrapper
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        with:
-          path: wrapper
-          persist-credentials: false
-      - name: Setup .NET
-        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
-        with:
-          # setup-dotnet reads the checked-out core's global.json when no version is supplied.
-          dotnet-version: ${{ hashFiles('global.json') == '' && '8.0.x' || '' }}
-      - name: Setup Node.js
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
-        with:
-          node-version: 20
-          registry-url: https://registry.npmjs.org
-      - name: Release metadata gate
-        shell: bash
-        run: node scripts/check_release_metadata.mjs wrapper > "$RUNNER_TEMP/metadata.log" 2>&1
-      - name: Assemble npm packages
-        shell: bash
-        run: node scripts/stage_npm_package.mjs wrapper "$PACKAGE_DIR" > "$RUNNER_TEMP/stage-package.log" 2>&1
-      - name: Build platform binary
-        shell: bash
-        run: bash scripts/build_binary.sh "${{ matrix.rid }}" > "$RUNNER_TEMP/build.log" 2>&1
-      - name: Binary smoke test
-        shell: bash
-        run: "./dist/${{ matrix.rid }}/${{ matrix.binary }} --version"
-      - name: Stage platform binary
-        shell: bash
-        run: bash scripts/prepare_npm_platform_package.sh "${{ matrix.rid }}" "$PACKAGE_DIR" > "$RUNNER_TEMP/stage-binary.log" 2>&1
-      - name: Package boundary gate
-        shell: bash
-        run: node scripts/check_package_boundary.mjs "$PACKAGE_DIR" main "${{ matrix.boundary }}" > "$RUNNER_TEMP/package-boundary.log" 2>&1
-      - name: Install native PDF dependencies for cores with renderer checks
-        if: hashFiles('.github/actions/setup-renderers/action.yml') != ''
-        uses: ./.github/actions/setup-renderers
-      - name: Packed install smoke test
+      - *setup-dotnet
+      - *setup-node
+      - *stage
+      - name: Build and stage the native executable
         shell: bash
         run: |
-          exec > "$RUNNER_TEMP/packed-install.log" 2>&1
-          pack_dir="$RUNNER_TEMP/docxkit-packages"
-          install_dir="$RUNNER_TEMP/docxkit-install"
-          mkdir -p "$pack_dir" "$install_dir"
-          (cd "$PACKAGE_DIR" && npm pack --pack-destination "$pack_dir" >/dev/null)
-          (cd "$PACKAGE_DIR/npm/platform-packages/${{ matrix.platform_dir }}" && npm pack --pack-destination "$pack_dir" >/dev/null)
-          cd "$install_dir"
-          npm init -y >/dev/null
-          npm install "$pack_dir"/*.tgz >/dev/null
-          cat > content.md <<'EOF'
-          ---
-          title: DocxKit 公开构建验收
-          template: executive-cn-official-docx
-          ---
-
-          # 一级标题
-
-          正文内容。DocxKit PDF acceptance.
-          EOF
-          npx --no-install docx-kit --version
-          npx --no-install docx-kit build content.md --out output --filename 公开构建验收.docx >/dev/null
-          test -f output/公开构建验收.docx
-          npx --no-install docx-kit qa output/公开构建验收.docx --report-json output/report.json --out output/qa >/dev/null
-          npx --no-install docx-kit sync-skill --to ./skills >/dev/null
-          test -f skills/docxkit/references/examples.md
-          npx --no-install docx-kit build node_modules/@dztabel/docxkit/examples/report.md --out sample >/dev/null
-          npx --no-install docx-kit qa sample/report.docx --report-json sample/report.json --out sample/qa >/dev/null
-      - name: Check installed PDF export and input preservation
-        if: hashFiles('.github/actions/setup-renderers/action.yml') != ''
-        shell: bash
-        env:
-          DOCXKIT_PDF_WITH: libreoffice
-        run: |
-          exec > "$RUNNER_TEMP/pdf-export.log" 2>&1
-          cd "$RUNNER_TEMP/docxkit-install"
-          cp output/公开构建验收.docx original.docx
-          node -e "require('node:fs').symlinkSync('公开构建验收.docx', 'output/alias.docx', 'file')"
-          if npx --no-install docx-kit render-copy output/公开构建验收.docx --filename alias.docx > alias.json; then exit 1; fi
-          npx --no-install docx-kit pdf output/公开构建验收.docx --out pdf --filename native.pdf > pdf-result.json
-          pdftotext -enc UTF-8 pdf/native.pdf pdf/native.txt
-          node <<'NODE'
-          const assert = require('node:assert/strict');
-          const fs = require('node:fs');
-          const result = require('./pdf-result.json');
-          assert.equal(require('./alias.json').ok, false);
-          assert.deepEqual(fs.readFileSync('output/公开构建验收.docx'), fs.readFileSync('original.docx'));
-          assert.equal(result.ok, true);
-          assert.equal(result.engine, 'libreoffice');
-          assert.match(result.engine_version, /^\d+\.\d+/);
-          assert.ok(result.page_count > 0);
-          assert.match(fs.readFileSync('pdf/native.txt', 'utf8'), /DocxKit\s+PDF\s+acceptance/);
-          console.log(`LibreOffice ${result.engine_version} exported ${result.page_count} page(s); input preserved.`);
-          NODE
-      - name: Hand the platform binary to the publish job
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+          exec > "$RUNNER_TEMP/build.log" 2>&1
+          bash scripts/build_binary.sh "$RID"
+          bash scripts/prepare_npm_platform_package.sh "$RID" "$PACKAGE_DIR"
+      - *pack
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: platform-binary-${{ matrix.platform_dir }}
-          path: dist/${{ matrix.rid }}/${{ matrix.binary }}
-          retention-days: 1
-          if-no-files-found: error
+          name: candidate-main-${{ needs.main-package.outputs.sha512 }}
+          path: main-candidate
+      - uses: ./.github/actions/setup-renderers
+      - name: Install accepted archives, exercise commands and export PDF
+        shell: bash
+        run: |
+          digest=$(openssl dgst -sha512 -r main-candidate/*.tgz | cut -d' ' -f1)
+          [[ "$digest" == "${{ needs.main-package.outputs.sha512 }}" ]]
+          bash scripts/smoke_npm_candidates.sh main-candidate/*.tgz candidate/*.tgz > "$RUNNER_TEMP/smoke.log" 2>&1
+      - *upload
 
-  publish-packages:
-    # 平台包与主包一律在这里统一发布：任何一个平台构建失败都不会有包落地，
-    # 版本号因此可以原样重试（2026-09 有一次 windows 发布失败前 darwin 包已上架，
-    # 重跑时二进制无法逐字节复现、integrity 守卫拒绝覆盖，那个版本号只能作废）。
+  distribution:
     needs: [resolve-core-ref, build-platform]
+    if: ${{ !cancelled() && needs.resolve-core-ref.result == 'success' && !inputs.verify_only && (inputs.rehearsal_run_id != '' || needs.build-platform.result == 'success') }}
     runs-on: ubuntu-latest
     steps:
       - *checkout-core
-      - name: Checkout public wrapper
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      - *setup-node
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          path: wrapper
-          persist-credentials: false
-      - name: Setup Node.js
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
-        with:
-          node-version: 20
-          registry-url: https://registry.npmjs.org
-      - name: Collect platform binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: platform-binary-*
-          path: platform-binaries
-      - name: Stage binaries into public packages
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.rehearsal_run_id || github.run_id }}
+          pattern: candidate-*
+          path: candidates
+      - name: Verify the three archives against the registry
+        if: inputs.publish != 'true'
         shell: bash
-        run: |
-          exec > "$RUNNER_TEMP/stage-packages.log" 2>&1
-          node scripts/stage_npm_package.mjs wrapper "$PACKAGE_DIR"
-          cp platform-binaries/platform-binary-darwin-arm64/docx-kit "$PACKAGE_DIR/npm/platform-packages/darwin-arm64/docx-kit"
-          cp platform-binaries/platform-binary-win32-x64/docx-kit.exe "$PACKAGE_DIR/npm/platform-packages/win32-x64/docx-kit.exe"
-          # artifact 不保留权限位，重新赋予可执行权限（npm 打包会带上文件模式）
-          chmod +x "$PACKAGE_DIR/npm/platform-packages/darwin-arm64/docx-kit"
-      - name: Release gates
-        run: |
-          exec > "$RUNNER_TEMP/release-checks.log" 2>&1
-          node scripts/check_release_metadata.mjs wrapper
-          node scripts/check_package_boundary.mjs "$PACKAGE_DIR" main darwin win32
-      - name: Publish packages
+        run: node scripts/publish_npm_packages.mjs --dry-run candidates > "$RUNNER_TEMP/rehearse.log" 2>&1
+      - name: Publish the accepted archives
         if: inputs.publish == 'true'
+        shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          node scripts/publish_npm_packages.mjs \
-            "$PACKAGE_DIR/npm/platform-packages/darwin-arm64" \
-            "$PACKAGE_DIR/npm/platform-packages/win32-x64" \
-            "$PACKAGE_DIR" 2> "$RUNNER_TEMP/npm-publish.log"
-      - name: Rehearse publish
-        if: inputs.publish != 'true'
-        run: |
-          node scripts/publish_npm_packages.mjs --dry-run \
-            "$PACKAGE_DIR/npm/platform-packages/darwin-arm64" \
-            "$PACKAGE_DIR/npm/platform-packages/win32-x64" \
-            "$PACKAGE_DIR" 2> "$RUNNER_TEMP/npm-rehearsal.log"
+        run: node scripts/publish_npm_packages.mjs candidates > "$RUNNER_TEMP/publish.log" 2>&1
