@@ -1,4 +1,5 @@
 name: release
+run-name: ${{ inputs.verify_only && 'Verify' || inputs.publish == 'true' && 'Publish' || 'Rehearse' }} DocxKit ${{ inputs.core_ref }}
 
 on:
   workflow_dispatch:
@@ -13,6 +14,10 @@ on:
         description: Exact docxkit-cli-core commit, tag, or branch to build
         required: true
         type: string
+      verify_only:
+        description: Run development checks for a reviewed, full private commit SHA
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -21,7 +26,7 @@ env:
   PACKAGE_DIR: wrapper/.release-package
 
 concurrency:
-  group: docxkit-release-${{ github.ref }}
+  group: docxkit-${{ inputs.verify_only && format('verify-{0}', inputs.core_ref) || format('release-{0}', github.ref) }}
   cancel-in-progress: false
 
 jobs:
@@ -30,6 +35,17 @@ jobs:
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
     steps:
+      - name: Require a full commit SHA for verification
+        if: inputs.verify_only
+        shell: bash
+        env:
+          CORE_REF: ${{ inputs.core_ref }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          [[ "$PUBLISH" == false && "$CORE_REF" =~ ^[0-9a-f]{40}$ ]] || {
+            echo 'Verification requires a full lowercase commit SHA and publish=false.' >&2
+            exit 1
+          }
       - name: Checkout private core
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
@@ -40,9 +56,71 @@ jobs:
       - name: Resolve immutable core commit
         id: resolve
         shell: bash
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        env:
+          CORE_REF: ${{ inputs.core_ref }}
+          VERIFY_ONLY: ${{ inputs.verify_only }}
+        run: |
+          sha=$(git rev-parse HEAD)
+          if [[ "$VERIFY_ONLY" == true && "$sha" != "$CORE_REF" ]]; then
+            echo 'The requested SHA did not resolve to that commit.' >&2
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  verify-core:
+    if: inputs.verify_only
+    needs: resolve-core-ref
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: dztabel-happy/docxkit-cli-core
+          ref: ${{ needs.resolve-core-ref.outputs.sha }}
+          ssh-key: ${{ secrets.CORE_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          global-json-file: global.json
+      - uses: ./.github/actions/setup-renderers
+      - name: Prepare Windows path tests
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $path = Join-Path $env:RUNNER_TEMP 'docxkit-case-sensitive'
+          New-Item -ItemType Directory -Path $path | Out-Null
+          fsutil.exe file setCaseSensitiveInfo $path enable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [void][IO.File]::CreateSymbolicLink((Join-Path $path 'link'), (Join-Path $path 'target'))
+          "DOCXKIT_CASE_SENSITIVE_TEST_ROOT=$path" >> $env:GITHUB_ENV
+      - name: Run .NET tests
+        shell: pwsh
+        run: |
+          $results = Join-Path $env:RUNNER_TEMP 'test-results'
+          dotnet test DocxKit.sln -c Release --logger trx --results-directory $results *> "$env:RUNNER_TEMP/dotnet-test.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $reports = @(Get-ChildItem -LiteralPath $results -Filter '*.trx')
+          if (!$reports) { throw 'No test results were produced.' }
+          $passed = $skipped = 0
+          foreach ($file in $reports) {
+            $counts = ([xml](Get-Content -LiteralPath $file.FullName -Raw)).TestRun.ResultSummary.Counters
+            $passed += [int]$counts.passed
+            $skipped += [int]$counts.notExecuted
+          }
+          Write-Output "$passed tests passed, $skipped skipped."
+      - name: Test npm publishing behavior
+        shell: bash
+        run: node --test scripts/publish_npm_packages.test.mjs > "$RUNNER_TEMP/npm-test.log" 2>&1
+      - name: Check formatting
+        if: runner.os == 'macOS'
+        shell: bash
+        run: dotnet format DocxKit.sln --verify-no-changes --no-restore > "$RUNNER_TEMP/format.log" 2>&1
 
   build-platform:
+    if: ${{ !inputs.verify_only }}
     needs: resolve-core-ref
     strategy:
       fail-fast: false
@@ -84,28 +162,29 @@ jobs:
           registry-url: https://registry.npmjs.org
       - name: Release metadata gate
         shell: bash
-        run: node scripts/check_release_metadata.mjs wrapper
+        run: node scripts/check_release_metadata.mjs wrapper > "$RUNNER_TEMP/metadata.log" 2>&1
       - name: Assemble npm packages
         shell: bash
-        run: node scripts/stage_npm_package.mjs wrapper "$PACKAGE_DIR"
+        run: node scripts/stage_npm_package.mjs wrapper "$PACKAGE_DIR" > "$RUNNER_TEMP/stage-package.log" 2>&1
       - name: Build platform binary
         shell: bash
-        run: bash scripts/build_binary.sh "${{ matrix.rid }}"
+        run: bash scripts/build_binary.sh "${{ matrix.rid }}" > "$RUNNER_TEMP/build.log" 2>&1
       - name: Binary smoke test
         shell: bash
         run: "./dist/${{ matrix.rid }}/${{ matrix.binary }} --version"
       - name: Stage platform binary
         shell: bash
-        run: bash scripts/prepare_npm_platform_package.sh "${{ matrix.rid }}" "$PACKAGE_DIR"
+        run: bash scripts/prepare_npm_platform_package.sh "${{ matrix.rid }}" "$PACKAGE_DIR" > "$RUNNER_TEMP/stage-binary.log" 2>&1
       - name: Package boundary gate
         shell: bash
-        run: node scripts/check_package_boundary.mjs "$PACKAGE_DIR" main "${{ matrix.boundary }}"
+        run: node scripts/check_package_boundary.mjs "$PACKAGE_DIR" main "${{ matrix.boundary }}" > "$RUNNER_TEMP/package-boundary.log" 2>&1
       - name: Install native PDF dependencies for cores with renderer checks
         if: hashFiles('.github/actions/setup-renderers/action.yml') != ''
         uses: ./.github/actions/setup-renderers
       - name: Packed install smoke test
         shell: bash
         run: |
+          exec > "$RUNNER_TEMP/packed-install.log" 2>&1
           pack_dir="$RUNNER_TEMP/docxkit-packages"
           install_dir="$RUNNER_TEMP/docxkit-install"
           mkdir -p "$pack_dir" "$install_dir"
@@ -138,6 +217,7 @@ jobs:
         env:
           DOCXKIT_PDF_WITH: libreoffice
         run: |
+          exec > "$RUNNER_TEMP/pdf-export.log" 2>&1
           cd "$RUNNER_TEMP/docxkit-install"
           cp output/公开构建验收.docx original.docx
           node -e "require('node:fs').symlinkSync('公开构建验收.docx', 'output/alias.docx', 'file')"
@@ -197,6 +277,7 @@ jobs:
       - name: Stage binaries into public packages
         shell: bash
         run: |
+          exec > "$RUNNER_TEMP/stage-packages.log" 2>&1
           node scripts/stage_npm_package.mjs wrapper "$PACKAGE_DIR"
           cp platform-binaries/platform-binary-darwin-arm64/docx-kit "$PACKAGE_DIR/npm/platform-packages/darwin-arm64/docx-kit"
           cp platform-binaries/platform-binary-win32-x64/docx-kit.exe "$PACKAGE_DIR/npm/platform-packages/win32-x64/docx-kit.exe"
@@ -204,6 +285,7 @@ jobs:
           chmod +x "$PACKAGE_DIR/npm/platform-packages/darwin-arm64/docx-kit"
       - name: Release gates
         run: |
+          exec > "$RUNNER_TEMP/release-checks.log" 2>&1
           node scripts/check_release_metadata.mjs wrapper
           node scripts/check_package_boundary.mjs "$PACKAGE_DIR" main darwin win32
       - name: Publish packages
@@ -214,11 +296,11 @@ jobs:
           node scripts/publish_npm_packages.mjs \
             "$PACKAGE_DIR/npm/platform-packages/darwin-arm64" \
             "$PACKAGE_DIR/npm/platform-packages/win32-x64" \
-            "$PACKAGE_DIR"
+            "$PACKAGE_DIR" 2> "$RUNNER_TEMP/npm-publish.log"
       - name: Rehearse publish
         if: inputs.publish != 'true'
         run: |
           node scripts/publish_npm_packages.mjs --dry-run \
             "$PACKAGE_DIR/npm/platform-packages/darwin-arm64" \
             "$PACKAGE_DIR/npm/platform-packages/win32-x64" \
-            "$PACKAGE_DIR"
+            "$PACKAGE_DIR" 2> "$RUNNER_TEMP/npm-rehearsal.log"
