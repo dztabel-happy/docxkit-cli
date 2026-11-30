@@ -11,7 +11,7 @@ on:
         type: choice
         options: ["false", "true"]
       core_ref:
-        description: Exact docxkit-cli-core commit, tag, or branch to build
+        description: Reviewed docxkit-cli-core commit (40 lowercase hex characters)
         required: true
         type: string
       verify_only:
@@ -35,37 +35,23 @@ jobs:
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
     steps:
-      - name: Require a full commit SHA for verification
-        if: inputs.verify_only
-        shell: bash
-        env:
-          CORE_REF: ${{ inputs.core_ref }}
-          PUBLISH: ${{ inputs.publish }}
-        run: |
-          [[ "$PUBLISH" == false && "$CORE_REF" =~ ^[0-9a-f]{40}$ ]] || {
-            echo 'Verification requires a full lowercase commit SHA and publish=false.' >&2
-            exit 1
-          }
-      - name: Checkout private core
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        with:
-          repository: dztabel-happy/docxkit-cli-core
-          ref: ${{ inputs.core_ref }}
-          ssh-key: ${{ secrets.CORE_DEPLOY_KEY }}
-          persist-credentials: false
-      - name: Resolve immutable core commit
+      - name: Check the workflow branch and source commit
         id: resolve
         shell: bash
         env:
           CORE_REF: ${{ inputs.core_ref }}
+          PUBLISH: ${{ inputs.publish }}
           VERIFY_ONLY: ${{ inputs.verify_only }}
         run: |
-          sha=$(git rev-parse HEAD)
-          if [[ "$VERIFY_ONLY" == true && "$sha" != "$CORE_REF" ]]; then
-            echo 'The requested SHA did not resolve to that commit.' >&2
+          if [[ "$GITHUB_REF" != refs/heads/main || ! "$CORE_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'Dispatch from main with a full lowercase commit SHA.' >&2
             exit 1
           fi
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [[ "$VERIFY_ONLY" == true && "$PUBLISH" == true ]]; then
+            echo 'Verification requires publish=false.' >&2
+            exit 1
+          fi
+          echo "sha=$CORE_REF" >> "$GITHUB_OUTPUT"
 
   verify-core:
     if: inputs.verify_only
@@ -76,12 +62,28 @@ jobs:
         os: [macos-15, windows-2022]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        with:
-          repository: dztabel-happy/docxkit-cli-core
-          ref: ${{ needs.resolve-core-ref.outputs.sha }}
-          ssh-key: ${{ secrets.CORE_DEPLOY_KEY }}
-          persist-credentials: false
+      - &checkout-core
+        name: Check out the reviewed commit
+        shell: bash
+        env:
+          CORE_SHA: ${{ needs.resolve-core-ref.outputs.sha }}
+          DEPLOY_KEY: ${{ secrets.CORE_DEPLOY_KEY }}
+        run: |
+          # Git can print the private commit subject even during a successful checkout.
+          exec > "$RUNNER_TEMP/core-checkout.log" 2>&1
+          key=$(mktemp)
+          hosts=$(mktemp)
+          trap 'rm -f -- "$key" "$hosts"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$key"
+          unset DEPLOY_KEY
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$hosts"
+          git init --quiet
+          git remote add origin git@github.com:dztabel-happy/docxkit-cli-core.git
+          GIT_SSH_COMMAND="/usr/bin/ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$hosts' -i '$key'" \
+            git fetch --quiet --depth=1 --no-tags origin "$CORE_SHA"
+          rm -f -- "$key" "$hosts"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$CORE_SHA"
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
         with:
           global-json-file: global.json
@@ -138,13 +140,7 @@ jobs:
             binary: docx-kit.exe
     runs-on: ${{ matrix.runner }}
     steps:
-      - name: Checkout private core
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        with:
-          repository: dztabel-happy/docxkit-cli-core
-          ref: ${{ needs.resolve-core-ref.outputs.sha }}
-          ssh-key: ${{ secrets.CORE_DEPLOY_KEY }}
-          persist-credentials: false
+      - *checkout-core
       - name: Checkout public wrapper
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
@@ -252,13 +248,7 @@ jobs:
     needs: [resolve-core-ref, build-platform]
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout private core
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        with:
-          repository: dztabel-happy/docxkit-cli-core
-          ref: ${{ needs.resolve-core-ref.outputs.sha }}
-          ssh-key: ${{ secrets.CORE_DEPLOY_KEY }}
-          persist-credentials: false
+      - *checkout-core
       - name: Checkout public wrapper
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
